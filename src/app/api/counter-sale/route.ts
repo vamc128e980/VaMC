@@ -1,3 +1,4 @@
+// stock deduction and purchases are not implemented, do not set USE_SERVER_COUNTER_SALE=true
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import { requireRole } from '@/lib/auth';
@@ -28,10 +29,10 @@ async function createCounterSale(input: CounterSaleInput) {
     const qty = Math.max(1, Number(item.quantity ?? 1));
     const unitPrice = Math.max(0, Number(item.unit_price ?? 0));
     return {
-      ...item,
       name: cleanName,
       quantity: qty,
       unit_price: unitPrice,
+      cooking_notes: item.cooking_notes ?? null,
     };
   });
 
@@ -77,6 +78,10 @@ async function createCounterSale(input: CounterSaleInput) {
     .select();
 
   if (itemsErr) {
+    await supabaseAdmin
+      .from('table_sessions')
+      .delete()
+      .eq('id', sessionRow.id);
     throw new Error(itemsErr.message || 'Failed to insert counter order items');
   }
 
@@ -112,10 +117,13 @@ export async function POST(request: NextRequest) {
 
   try {
     const result = await createCounterSale(parsed.data as CounterSaleInput);
-    return NextResponse.json({ success: true, ...result }, { status: 201 });
+    const res = NextResponse.json({ success: true, ...result }, { status: 201 });
+    res.headers.set('Cache-Control', 'no-store, private');
+    return res;
   } catch (err) {
+    console.error('[counter-sale] Failed to create counter sale:', err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Counter sale failed.' },
+      { error: 'Counter sale failed.' },
       { status: 500 },
     );
   }

@@ -13,12 +13,45 @@
 
 html,
 body {
+  width: 100%;
+  max-width: 100%;
   color: #FCF6BA;
-  background-color: #050505;
+  background-color: transparent;
   font-family: Arial, Helvetica, sans-serif;
-  overflow-x: hidden;
+  overflow-x: clip;
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
   top: 0px !important;
   position: static !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body {
+    scroll-behavior: auto;
+  }
+}
+
+img,
+video,
+canvas,
+svg {
+  max-width: 100%;
+  height: auto;
+}
+
+button,
+[role="tab"],
+a {
+  touch-action: manipulation;
+}
+
+@media (max-width: 768px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
 }
 
 /* Base custom luxury gold scrollbar */
@@ -47,27 +80,39 @@ body {
   background: #c59b27;
 }
 
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* =========================================================================
    COMPLETELY HIDE GOOGLE TRANSLATE WHITE TOP BANNER, POPUPS & IFRAMES
    ========================================================================= */
 .goog-te-banner-frame,
 .goog-te-banner-frame.skiptranslate,
 iframe.goog-te-banner-frame,
+iframe.VIpgJd-ZVi9od-ORHb-OEVmcd,
+.VIpgJd-ZVi9od-ORHb-OEVmcd,
+.VIpgJd-ZVi9od-aZ2wEe-wOHMyf,
+.VIpgJd-ZVi9od-SmfZ-OEVmcd-tJHJj,
 #goog-gt-tt,
-.goog-te-balloon-frame {
-  display: none !important;
+.goog-te-balloon-frame,
+body > .skiptranslate {
   visibility: hidden !important;
   opacity: 0 !important;
+  position: fixed !important;
+  top: -9999px !important;
+  left: -9999px !important;
   height: 0px !important;
+  max-height: 0px !important;
   width: 0px !important;
+  overflow: hidden !important;
   border: none !important;
   pointer-events: none !important;
-}
-
-body > .skiptranslate {
-  display: none !important;
-  visibility: hidden !important;
-  height: 0px !important;
 }
 
 .goog-text-highlight {

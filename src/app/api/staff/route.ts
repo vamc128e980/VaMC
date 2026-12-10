@@ -1,19 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import {
-  clearSessionCookies,
+  checkRateLimit,
   createSessionToken,
+  getClientIp,
   hashPasswordScrypt,
   isHttpsRequest,
   requireRole,
+  resetRateLimit,
   setSessionCookies,
   verifyPasswordScrypt,
   getSessionSecret,
 } from '@/lib/auth';
 
-function jsonNoStore(data: Record<string, unknown>, status = 200): NextResponse {
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+function jsonNoStore(
+  data: Record<string, unknown>,
+  status = 200,
+  headers?: Record<string, string>,
+): NextResponse {
   const res = NextResponse.json(data, { status });
   res.headers.set('Cache-Control', 'no-store, private');
+  if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      res.headers.set(key, value);
+    }
+  }
   return res;
 }
 
@@ -26,7 +40,7 @@ export async function GET(request: NextRequest) {
   const supabaseAdmin = getSupabaseAdmin();
   const { data, error } = await supabaseAdmin
     .from('staff_accounts')
-    .select('id, identifier, name, role, is_active, created_at, updated_at')
+    .select('id, identifier, name, phone, role, is_active, created_at, updated_at')
     .eq('role', 'waiter')
     .order('id', { ascending: true });
 
@@ -34,7 +48,7 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: 'Failed to load staff directory.' }, 500);
   }
 
-  return jsonNoStore({ waiters: data ?? [] });
+  return jsonNoStore({ success: true, waiters: data ?? [] });
 }
 
 export async function POST(request: NextRequest) {
@@ -53,6 +67,7 @@ export async function POST(request: NextRequest) {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const identifier =
     typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
   const password = typeof body.password === 'string' ? body.password.trim() : '';
 
   if (!name || name.length > 100) {
@@ -61,8 +76,11 @@ export async function POST(request: NextRequest) {
   if (!identifier || identifier.length > 128) {
     return jsonNoStore({ error: 'Valid login ID is required.' }, 400);
   }
-  if (!password || password.length < 4 || password.length > 128) {
-    return jsonNoStore({ error: 'PIN / password must be at least 4 characters.' }, 400);
+  if (phone.length > 32) {
+    return jsonNoStore({ error: 'Phone number must be at most 32 characters.' }, 400);
+  }
+  if (!password || password.length < 6 || password.length > 128) {
+    return jsonNoStore({ error: 'Password must be at least 6 characters.' }, 400);
   }
 
   const supabaseAdmin = getSupabaseAdmin();
@@ -72,6 +90,7 @@ export async function POST(request: NextRequest) {
     .from('staff_accounts')
     .insert({
       name,
+      phone: phone || null,
       role: 'waiter',
       identifier,
       password_hash: passwordHash,
@@ -80,7 +99,7 @@ export async function POST(request: NextRequest) {
       failed_attempts: 0,
       locked_until: null,
     })
-    .select('id, identifier, name, role, is_active, created_at, updated_at')
+    .select('id, identifier, name, phone, role, is_active, created_at, updated_at')
     .single();
 
   if (error) {
@@ -115,6 +134,10 @@ export async function PATCH(request: NextRequest) {
   if (scope === 'admin_self') {
     const currentPassword =
       typeof body.currentPassword === 'string' ? body.currentPassword.trim() : '';
+    const currentIdentifier =
+      typeof body.currentIdentifier === 'string'
+        ? body.currentIdentifier.trim().toLowerCase()
+        : '';
     const newIdentifier =
       typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
     const newPassword =
@@ -132,7 +155,7 @@ export async function PATCH(request: NextRequest) {
 
     const { data: adminRow, error: fetchErr } = await supabaseAdmin
       .from('staff_accounts')
-      .select('id, identifier, name, password_hash, session_version')
+      .select('id, identifier, name, password_hash, session_version, is_active, locked_until')
       .eq('id', auth.session.id)
       .eq('role', 'admin')
       .maybeSingle();
@@ -140,10 +163,51 @@ export async function PATCH(request: NextRequest) {
     if (fetchErr || !adminRow || typeof adminRow.password_hash !== 'string') {
       return jsonNoStore({ error: 'Admin account not found.' }, 404);
     }
+    if (adminRow.is_active === false) {
+      return jsonNoStore({ error: 'Account is disabled.' }, 403);
+    }
+    if (adminRow.locked_until && new Date(adminRow.locked_until).getTime() > Date.now()) {
+      return jsonNoStore({ error: 'Account is temporarily locked.' }, 423);
+    }
+    if (
+      currentIdentifier &&
+      currentIdentifier !== String(adminRow.identifier || '').trim().toLowerCase()
+    ) {
+      return jsonNoStore({ error: 'Current login ID does not match.' }, 401);
+    }
+
+    const ip = getClientIp(request);
+    const selfRateKey = `admin-self:${ip}:${auth.session.id}`;
+    const selfRate = await checkRateLimit(selfRateKey, 10, 300);
+    if (!selfRate.allowed) {
+      return jsonNoStore(
+        { error: 'Too many verification attempts. Please try again later.' },
+        429,
+        { 'Retry-After': String(selfRate.retryAfterSeconds) },
+      );
+    }
 
     if (!verifyPasswordScrypt(currentPassword, adminRow.password_hash)) {
+      const { data: lockRows } = await supabaseAdmin.rpc(
+        'record_staff_login_failure',
+        {
+          p_staff_id: adminRow.id,
+          p_max_attempts: 5,
+          p_lockout_seconds: 15 * 60,
+        },
+      );
+      const lockInfo = Array.isArray(lockRows) ? lockRows[0] : lockRows;
+      if (lockInfo?.locked_until) {
+        const retrySecs = Math.max(1, Number(lockInfo.retry_after_seconds ?? 900));
+        return jsonNoStore(
+          { error: `Too many failed attempts. Account locked for ${Math.ceil(retrySecs / 60)} min.` },
+          423,
+          { 'Retry-After': String(retrySecs) },
+        );
+      }
       return jsonNoStore({ error: 'Incorrect current password.' }, 401);
     }
+    await resetRateLimit(selfRateKey);
 
     const nextVersion = Number(adminRow.session_version ?? 1) + 1;
     const nextIdentifier = newIdentifier || adminRow.identifier;
@@ -175,6 +239,7 @@ export async function PATCH(request: NextRequest) {
       'admin',
       nextVersion,
       secret,
+      Number(adminRow.id),
     );
     const res = jsonNoStore({
       success: true,
@@ -224,13 +289,23 @@ export async function PATCH(request: NextRequest) {
 
   if (typeof body.password === 'string') {
     const cleanPass = body.password.trim();
-    if (!cleanPass || cleanPass.length < 4 || cleanPass.length > 128) {
-      return jsonNoStore({ error: 'PIN / password must be at least 4 characters.' }, 400);
+    if (!cleanPass || cleanPass.length < 6 || cleanPass.length > 128) {
+      return jsonNoStore({ error: 'Password must be at least 6 characters.' }, 400);
     }
     updates.password_hash = hashPasswordScrypt(cleanPass);
     updates.failed_attempts = 0;
     updates.locked_until = null;
     revokeSessions = true;
+  }
+
+  if (typeof body.phone === 'string') {
+    const cleanPhone = body.phone.trim();
+    if (cleanPhone.length > 32) {
+      return jsonNoStore({ error: 'Phone number must be at most 32 characters.' }, 400);
+    }
+    updates.phone = cleanPhone || null;
+  } else if (body.phone === null) {
+    updates.phone = null;
   }
 
   if (typeof body.is_active === 'boolean') {
@@ -246,7 +321,7 @@ export async function PATCH(request: NextRequest) {
     .from('staff_accounts')
     .update(updates)
     .eq('id', waiterId)
-    .select('id, identifier, name, role, is_active, created_at, updated_at')
+    .select('id, identifier, name, phone, role, is_active, created_at, updated_at')
     .single();
 
   if (updateError) {
@@ -274,19 +349,20 @@ export async function DELETE(request: NextRequest) {
   }
 
   const supabaseAdmin = getSupabaseAdmin();
-  const { error } = await supabaseAdmin
+  const { data: deletedRow, error } = await supabaseAdmin
     .from('staff_accounts')
     .delete()
     .eq('id', waiterId)
-    .eq('role', 'waiter');
+    .eq('role', 'waiter')
+    .select('id')
+    .maybeSingle();
 
   if (error) {
     return jsonNoStore({ error: 'Failed to delete waiter account.' }, 500);
   }
-
-  const res = jsonNoStore({ success: true });
-  if (auth.session.id === waiterId) {
-    clearSessionCookies(res, isHttpsRequest(request));
+  if (!deletedRow) {
+    return jsonNoStore({ error: 'Waiter account not found.' }, 404);
   }
-  return res;
+
+  return jsonNoStore({ success: true });
 }

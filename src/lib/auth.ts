@@ -24,6 +24,7 @@ export type UserRole = 'admin' | 'waiter';
 export interface SessionPayload {
   sub: string;
   role: UserRole;
+  uid?: number;
   sv: number;
   iat: number;
   exp: number;
@@ -43,21 +44,48 @@ export function getSessionSecret(): string {
 }
 
 export function isHttpsRequest(request: NextRequest): boolean {
-  const forwardedProto = request.headers.get('x-forwarded-proto');
-  if (forwardedProto) {
-    return forwardedProto.split(',')[0].trim() === 'https';
-  }
-  return request.nextUrl.protocol === 'https:';
+  const forwardedProto = request.headers
+    .get('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  return (
+    process.env.NODE_ENV === 'production' ||
+    request.nextUrl.protocol === 'https:' ||
+    forwardedProto === 'https'
+  );
 }
 
 export function getClientIp(request: NextRequest): string {
-  const forwardedFor = request.headers.get('x-forwarded-for');
-  if (forwardedFor) {
-    const first = forwardedFor.split(',')[0]?.trim();
-    if (first) return first.slice(0, 128);
+  // Prefer platform-set edge IP headers that cannot be freely forged by clients
+  const requestWithIp = request as NextRequest & { ip?: string };
+  if (requestWithIp.ip && /^[0-9a-fA-F:.]+$/.test(requestWithIp.ip)) {
+    return requestWithIp.ip.slice(0, 128);
+  }
+  const vercelIp = request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim();
+  if (vercelIp && /^[0-9a-fA-F:.]+$/.test(vercelIp)) {
+    return vercelIp.slice(0, 128);
+  }
+  const cfIp = request.headers.get('cf-connecting-ip')?.trim();
+  if (cfIp && /^[0-9a-fA-F:.]+$/.test(cfIp)) {
+    return cfIp.slice(0, 128);
   }
   const realIp = request.headers.get('x-real-ip')?.trim();
-  if (realIp) return realIp.slice(0, 128);
+  if (realIp && /^[0-9a-fA-F:.]+$/.test(realIp)) {
+    return realIp.slice(0, 128);
+  }
+  const forwardedFor = request.headers.get('x-forwarded-for');
+  if (forwardedFor) {
+    // Use the rightmost entry added by the immediate upstream reverse proxy
+    const entries = forwardedFor
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => /^[0-9a-fA-F:.]+$/.test(part));
+    const proxyIp = entries[entries.length - 1];
+    if (proxyIp) {
+      return proxyIp.slice(0, 128);
+    }
+  }
   return 'unknown';
 }
 
@@ -71,6 +99,17 @@ export function hashPasswordScrypt(plainPassword: string): string {
   return `scrypt:${salt}:${derived}`;
 }
 
+export function isScryptHash(storedHash: string): boolean {
+  const parts = storedHash.trim().split(':');
+  return (
+    parts.length === 3 &&
+    parts[0] === 'scrypt' &&
+    Boolean(parts[1]) &&
+    Boolean(parts[2]) &&
+    parts[2].length % 2 === 0
+  );
+}
+
 export function verifyPasswordScrypt(
   plainPassword: string,
   storedHash: string,
@@ -81,13 +120,12 @@ export function verifyPasswordScrypt(
     return false;
   }
 
-  const parts = trimmedStored.split(':');
-  if (parts.length === 3 && parts[0] === 'scrypt') {
-    const [, salt, expectedHex] = parts;
-    if (!salt || !expectedHex || expectedHex.length % 2 !== 0) {
-      return false;
-    }
+  if (!isScryptHash(trimmedStored)) {
+    return false;
+  }
 
+  try {
+    const [, salt, expectedHex] = trimmedStored.split(':');
     const expectedKey = Buffer.from(expectedHex, 'hex');
     if (expectedKey.length === 0) {
       return false;
@@ -98,11 +136,9 @@ export function verifyPasswordScrypt(
       derivedKey.length === expectedKey.length &&
       timingSafeEqual(derivedKey, expectedKey)
     );
+  } catch {
+    return false;
   }
-
-  const a = Buffer.from(cleanPass, 'utf8');
-  const b = Buffer.from(trimmedStored, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function createSessionToken(
@@ -110,12 +146,16 @@ export function createSessionToken(
   role: UserRole,
   sessionVersion: number,
   secret: string,
+  staffId?: number,
 ): string {
   const now = Math.floor(Date.now() / 1000);
 
   const payload: SessionPayload = {
     sub: identifier,
     role,
+    ...(Number.isSafeInteger(staffId) && Number(staffId) > 0
+      ? { uid: Number(staffId) }
+      : {}),
     sv:
       Number.isInteger(sessionVersion) && sessionVersion > 0
         ? sessionVersion
@@ -179,6 +219,8 @@ export function verifySessionTokenStructure(
       typeof payload.sub !== 'string' ||
       payload.sub.length === 0 ||
       payload.sub.length > 256 ||
+      (payload.uid !== undefined &&
+        (!Number.isSafeInteger(payload.uid) || payload.uid <= 0)) ||
       !['admin', 'waiter'].includes(payload.role) ||
       !Number.isSafeInteger(payload.sv) ||
       payload.sv < 1 ||
@@ -221,20 +263,25 @@ export async function getVerifiedSession(
   }
 
   const supabaseAdmin = getSupabaseAdmin();
-  const { data: account, error } = await supabaseAdmin
+  const escapedSub = payload.sub.trim().replace(/[%_\\]/g, '\\$&');
+  let accountQuery = supabaseAdmin
     .from('staff_accounts')
     .select(
       'id, identifier, name, role, is_active, session_version, locked_until',
-    )
-    .eq('identifier', payload.sub)
+    );
+  accountQuery = payload.uid
+    ? accountQuery.eq('id', payload.uid)
+    : accountQuery.ilike('identifier', escapedSub);
+  const { data: account, error } = await accountQuery
     .eq('role', payload.role)
+    .limit(1)
     .maybeSingle();
 
   if (error || !account || account.is_active === false) {
     return null;
   }
 
-  const dbVersion = Number(account.session_version ?? 1);
+  const dbVersion = Math.max(1, Number(account.session_version ?? 1));
   if (dbVersion !== payload.sv) {
     return null;
   }
@@ -349,66 +396,36 @@ export async function checkRateLimit(
   maxAttempts: number,
   windowSeconds: number,
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-  const supabaseAdmin = getSupabaseAdmin();
-  const now = new Date();
-  const nowMs = now.getTime();
-
-  const { data: existing, error: fetchError } = await supabaseAdmin
-    .from('rate_limits')
-    .select('rate_key, window_start, attempt_count')
-    .eq('rate_key', rateKey)
-    .maybeSingle();
-
-  if (fetchError) {
-    console.error('Rate limit read error:', fetchError.message);
-    return { allowed: true, retryAfterSeconds: 0 };
+  if (!rateKey || rateKey.length > 512 || !Number.isInteger(maxAttempts) || maxAttempts < 1 ||
+      !Number.isInteger(windowSeconds) || windowSeconds < 1) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, windowSeconds || 1) };
   }
-
-  if (!existing) {
-    await supabaseAdmin.from('rate_limits').insert({
-      rate_key: rateKey,
-      window_start: now.toISOString(),
-      attempt_count: 1,
-      updated_at: now.toISOString(),
+  try {
+    const supabaseAdmin = getSupabaseAdmin();
+    const { data, error } = await supabaseAdmin.rpc('check_rate_limit_atomic', {
+      p_rate_key: rateKey,
+      p_max_attempts: maxAttempts,
+      p_window_seconds: windowSeconds,
     });
-    return { allowed: true, retryAfterSeconds: 0 };
-  }
-
-  const windowStartMs = new Date(existing.window_start).getTime();
-  const elapsedSeconds = Math.floor((nowMs - windowStartMs) / 1000);
-
-  if (elapsedSeconds >= windowSeconds) {
-    await supabaseAdmin
-      .from('rate_limits')
-      .update({
-        window_start: now.toISOString(),
-        attempt_count: 1,
-        updated_at: now.toISOString(),
-      })
-      .eq('rate_key', rateKey);
-    return { allowed: true, retryAfterSeconds: 0 };
-  }
-
-  const nextCount = Number(existing.attempt_count ?? 0) + 1;
-  await supabaseAdmin
-    .from('rate_limits')
-    .update({
-      attempt_count: nextCount,
-      updated_at: now.toISOString(),
-    })
-    .eq('rate_key', rateKey);
-
-  if (nextCount > maxAttempts) {
+    if (error || !Array.isArray(data) || !data[0] || typeof data[0].allowed !== 'boolean') {
+      console.error('Atomic rate limit check failed:', error?.message || 'Invalid RPC response');
+      return { allowed: false, retryAfterSeconds: windowSeconds };
+    }
     return {
-      allowed: false,
-      retryAfterSeconds: Math.max(1, windowSeconds - elapsedSeconds),
+      allowed: data[0].allowed,
+      retryAfterSeconds: Math.max(0, Number(data[0].retry_after_seconds) || 0),
     };
+  } catch (error) {
+    console.error('Atomic rate limit check failed:', error);
+    return { allowed: false, retryAfterSeconds: windowSeconds };
   }
-
-  return { allowed: true, retryAfterSeconds: 0 };
 }
 
 export async function resetRateLimit(rateKey: string): Promise<void> {
   const supabaseAdmin = getSupabaseAdmin();
-  await supabaseAdmin.from('rate_limits').delete().eq('rate_key', rateKey);
+  const { error } = await supabaseAdmin
+    .from('rate_limit_buckets')
+    .delete()
+    .eq('rate_key', rateKey);
+  if (error) throw new Error(`Rate limit reset failed: ${error.message}`);
 }

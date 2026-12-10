@@ -1,7 +1,14 @@
-// @ts-nocheck
 import type { Metadata, Viewport } from 'next';
-import { Inter, Outfit } from 'next/font/google';
+import {
+  Berkshire_Swash,
+  Dela_Gothic_One,
+  Inter,
+  Outfit,
+  Yatra_One,
+} from 'next/font/google';
 import './globals.css';
+import './glass.css';
+import { GlassMotionRoot, LiquidGlassDefs } from '@/components/LiquidGlass';
 
 const inter = Inter({
   subsets: ['latin'],
@@ -15,12 +22,32 @@ const outfit = Outfit({
   display: 'swap',
 });
 
+const joyboyFont = Dela_Gothic_One({
+  subsets: ['latin'],
+  weight: '400',
+  variable: '--font-joyboy',
+  display: 'swap',
+});
+
+const deepthisFont = Berkshire_Swash({
+  subsets: ['latin'],
+  weight: '400',
+  variable: '--font-deepthis',
+  display: 'swap',
+});
+
+const simhaFont = Yatra_One({
+  subsets: ['latin'],
+  weight: '400',
+  variable: '--font-simha',
+  display: 'swap',
+});
+
 export const viewport: Viewport = {
   themeColor: '#050505',
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1,
-  userScalable: false,
+  viewportFit: 'cover',
 };
 
 export const metadata: Metadata = {
@@ -41,7 +68,7 @@ export const metadata: Metadata = {
       { url: '/favicon.ico', sizes: 'any' },
       { url: '/icon.png', type: 'image/png' },
     ],
-    apple: [{ url: '/apple-touch-icon.png' }],
+    apple: [{ url: '/icon.png' }],
   },
   openGraph: {
     title: 'Vujwala Simha Dry Fruits & Nuts | Royal Fine-Dine',
@@ -59,13 +86,20 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={`${inter.variable} ${outfit.variable} dark`}>
+    <html
+      lang="en"
+      data-scroll-behavior="smooth"
+      className={`${inter.variable} ${outfit.variable} ${joyboyFont.variable} ${deepthisFont.variable} ${simhaFont.variable} dark`}
+    >
       <head>
         {/* Anti-Flicker & Dark Canvas Background */}
         <meta name="color-scheme" content="dark" />
       </head>
-      <body className="min-h-screen bg-[#050505] text-[#FCF6BA] font-sans antialiased selection:bg-[#D4AF37] selection:text-black">
-        {children}
+      <body className="min-h-[100dvh] w-full overflow-x-hidden bg-[#06080c] text-[#FCF6BA] font-sans antialiased selection:bg-[#FF6B2B] selection:text-black">
+        <GlassMotionRoot>
+          <LiquidGlassDefs />
+          {children}
+        </GlassMotionRoot>
       </body>
     </html>
   );

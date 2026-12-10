@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 import {
   SESSION_COOKIE,
   UserRole,
@@ -9,9 +12,12 @@ import {
   getClientIp,
   getSessionSecret,
   getVerifiedSession,
+  hashPasswordScrypt,
   isHttpsRequest,
+  isScryptHash,
   resetRateLimit,
   setSessionCookies,
+  verifySessionTokenStructure,
   verifyPasswordScrypt,
 } from '@/lib/auth';
 
@@ -36,7 +42,64 @@ function jsonResponse(
   return response;
 }
 
-function buildLogoutResponse(secure: boolean): NextResponse {
+async function buildLogoutResponse(
+  request: NextRequest,
+  secure: boolean,
+): Promise<NextResponse> {
+  const rawToken = request.cookies.get(SESSION_COOKIE)?.value;
+  if (rawToken) {
+    let payload;
+    try {
+      payload = verifySessionTokenStructure(rawToken, getSessionSecret());
+    } catch (error) {
+      console.error('Unable to validate session during logout:', error);
+      return jsonResponse(
+        { success: false, error: 'Unable to securely end this session. Please retry.' },
+        503,
+        { 'Retry-After': '2' },
+      );
+    }
+
+    if (payload) {
+      try {
+        const supabaseAdmin = getSupabaseAdmin();
+        const escapedSub = payload.sub.trim().replace(/[%_\\]/g, '\\$&');
+        let accountQuery = supabaseAdmin
+          .from('staff_accounts')
+          .select('id, session_version')
+          .eq('role', payload.role);
+        accountQuery = payload.uid
+          ? accountQuery.eq('id', payload.uid)
+          : accountQuery.ilike('identifier', escapedSub);
+        const { data: account, error: lookupErr } = await accountQuery
+          .limit(1)
+          .maybeSingle();
+
+        if (lookupErr) throw lookupErr;
+        if (account) {
+          const currentVersion = Math.max(1, Number(account.session_version ?? 1));
+          if (currentVersion === payload.sv) {
+            const { error: revokeErr } = await supabaseAdmin
+              .from('staff_accounts')
+              .update({
+                session_version: currentVersion + 1,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', account.id);
+            if (revokeErr) throw revokeErr;
+          }
+        }
+      } catch (error) {
+        console.error('Session revocation failed during logout:', error);
+        return jsonResponse(
+          { success: false, error: 'Unable to securely end this session. Please retry.' },
+          503,
+          { 'Retry-After': '2' },
+        );
+      }
+    }
+  }
+
   const response = jsonResponse({
     success: true,
     authenticated: false,
@@ -66,7 +129,7 @@ export async function POST(request: NextRequest) {
     }
 
     if ((body as { action?: unknown }).action === 'logout') {
-      return buildLogoutResponse(secure);
+      return buildLogoutResponse(request, secure);
     }
 
     const secret = getSessionSecret();
@@ -109,7 +172,6 @@ export async function POST(request: NextRequest) {
     const ip = getClientIp(request);
     const rateKey = `login:${targetRole}:${ip}:${identifier}`;
 
-    // Run rate-limit check and primary account lookup in parallel
     const [rateCheck, primaryLookup] = await Promise.all([
       checkRateLimit(rateKey, 10, 300),
       supabaseAdmin
@@ -135,7 +197,6 @@ export async function POST(request: NextRequest) {
     let account = primaryLookup.data;
     let queryError = primaryLookup.error;
 
-    // Fallback to case-insensitive name match for waiter login
     if (!queryError && !account && targetRole === 'waiter') {
       const escapedName = trimmedIdentifier.replace(/[%_\\]/g, '\\$&');
       const byName = await supabaseAdmin
@@ -143,10 +204,11 @@ export async function POST(request: NextRequest) {
         .select(ACCOUNT_COLUMNS)
         .eq('role', targetRole)
         .ilike('name', escapedName)
-        .limit(1)
-        .maybeSingle();
-      account = byName.data;
+        .limit(2);
       queryError = byName.error;
+      if (byName.data && byName.data.length === 1) {
+        account = byName.data[0];
+      }
     }
 
     if (queryError) {
@@ -183,35 +245,57 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const validPassword =
-      typeof account.password_hash === 'string' &&
-      verifyPasswordScrypt(password, account.password_hash);
+    const storedHash =
+      typeof account.password_hash === 'string' ? account.password_hash : '';
+    let validPassword = false;
 
-    if (!validPassword) {
-      const nextAttempts = Number(account.failed_attempts ?? 0) + 1;
-      const shouldLock = nextAttempts >= MAX_FAILED_ATTEMPTS;
-      const lockExpiry = shouldLock
-        ? new Date(Date.now() + LOCKOUT_MINUTES * 60 * 1000).toISOString()
-        : null;
-
-      await supabaseAdmin
+    if (storedHash && isScryptHash(storedHash)) {
+      validPassword = verifyPasswordScrypt(password, storedHash);
+    } else if (storedHash && storedHash.trim() === password) {
+      validPassword = true;
+      const upgradedHash = hashPasswordScrypt(password);
+      const { error: upgradeErr } = await supabaseAdmin
         .from('staff_accounts')
         .update({
-          failed_attempts: shouldLock ? 0 : nextAttempts,
-          locked_until: lockExpiry,
+          password_hash: upgradedHash,
           updated_at: new Date().toISOString(),
         })
         .eq('id', account.id);
+      if (upgradeErr) {
+        console.error('Legacy password upgrade failed:', upgradeErr.message);
+        return jsonResponse(
+          { error: 'Authentication service unavailable.' },
+          500,
+        );
+      }
+    }
 
-      if (shouldLock) {
+    if (!validPassword) {
+      const { data: failureResult, error: attemptUpdateErr } = await supabaseAdmin.rpc(
+        'record_staff_login_failure',
+        {
+          p_staff_id: account.id,
+          p_max_attempts: MAX_FAILED_ATTEMPTS,
+          p_lockout_seconds: LOCKOUT_MINUTES * 60,
+        },
+      );
+      const failure = Array.isArray(failureResult) ? failureResult[0] : null;
+      if (attemptUpdateErr || !failure) {
+        console.error('Failed-attempt counter update failed:', attemptUpdateErr?.message || 'No account updated');
+        return jsonResponse({ error: 'Authentication service unavailable.' }, 503);
+      }
+
+      if (failure.locked_until) {
+        const lockExpiry = String(failure.locked_until);
+        const retryAfterSeconds = Math.max(1, Number(failure.retry_after_seconds) || LOCKOUT_MINUTES * 60);
         return jsonResponse(
           {
             error: `Account locked for ${LOCKOUT_MINUTES} minutes after too many failed attempts.`,
             lockedUntil: lockExpiry,
-            retryAfterSeconds: LOCKOUT_MINUTES * 60,
+            retryAfterSeconds,
           },
           423,
-          { 'Retry-After': String(LOCKOUT_MINUTES * 60) },
+          { 'Retry-After': String(retryAfterSeconds) },
         );
       }
 
@@ -224,8 +308,7 @@ export async function POST(request: NextRequest) {
     const hadFailures =
       Number(account.failed_attempts ?? 0) > 0 || Boolean(account.locked_until);
 
-    // Clear lock/failure counters and rate limit in parallel
-    await Promise.all([
+    const [failureResetResult] = await Promise.all([
       hadFailures
         ? supabaseAdmin
             .from('staff_accounts')
@@ -238,16 +321,21 @@ export async function POST(request: NextRequest) {
         : Promise.resolve(),
       resetRateLimit(rateKey),
     ]);
+    if (failureResetResult && 'error' in failureResetResult && failureResetResult.error) {
+      console.error('Login failure-counter reset failed:', failureResetResult.error.message);
+      return jsonResponse({ error: 'Authentication service unavailable.' }, 503);
+    }
 
     const sessionIdentifier = String(account.identifier || identifier)
       .trim()
       .toLowerCase();
-    const sessionVersion = Number(account.session_version ?? 1);
+    const sessionVersion = Math.max(1, Number(account.session_version ?? 1));
     const token = createSessionToken(
       sessionIdentifier,
       targetRole,
       sessionVersion,
       secret,
+      Number(account.id),
     );
 
     const staffName =
@@ -280,7 +368,7 @@ export async function GET(request: NextRequest) {
     const session = await getVerifiedSession(request);
 
     if (!session) {
-      const response = jsonResponse({ authenticated: false }, 401);
+      const response = jsonResponse({ authenticated: false }, 200);
       if (request.cookies.get(SESSION_COOKIE)?.value) {
         clearSessionCookies(response, secure);
       }
@@ -301,5 +389,5 @@ export async function GET(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return buildLogoutResponse(isHttpsRequest(request));
+  return buildLogoutResponse(request, isHttpsRequest(request));
 }

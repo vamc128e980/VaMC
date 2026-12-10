@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import { requireRole } from '@/lib/auth';
+import { syncTableOccupiedStatus } from '@/lib/table-sessions';
 import { floorResetSchema } from '@/lib/validation';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function POST(request: NextRequest) {
   const auth = await requireRole(request, ['admin', 'waiter']);
@@ -33,9 +37,10 @@ export async function POST(request: NextRequest) {
     .from('table_sessions')
     .update({
       status: 'closed',
+      customer_phone: null,
       closed_at: new Date().toISOString(),
     })
-    .eq('status', 'active');
+    .in('status', ['active', 'billing_pending']);
 
   if (session_id) {
     query = query.eq('id', session_id);
@@ -48,5 +53,22 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Failed to reset table session.' }, { status: 500 });
   }
 
-  return NextResponse.json({ success: true, resetSessions: data ?? [] });
+  const affectedTables = Array.from(
+    new Set(
+      [
+        ...(table_number ? [table_number] : []),
+        ...((data ?? [])
+          .map((s) => Number(s.table_number))
+          .filter((n) => Number.isInteger(n) && n > 0)),
+      ],
+    ),
+  );
+
+  const occupancyResults = await Promise.allSettled(
+    affectedTables.map((tblNum) => syncTableOccupiedStatus(tblNum)),
+  );
+  const occupancyFailed = occupancyResults.some((result) => result.status === 'rejected');
+  if (occupancyFailed) console.error('[floor/reset] One or more table occupancy refreshes failed.', occupancyResults);
+
+  return NextResponse.json({ success: true, resetSessions: data ?? [], ...(occupancyFailed ? { syncWarnings: ['Some table occupancy states need a refresh.'] } : {}) });
 }
