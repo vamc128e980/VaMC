@@ -10,6 +10,45 @@ export interface RealtimeTableWatch {
   onEvent: () => void;
 }
 
+type ManagedChannel = ReturnType<typeof supabase.channel>;
+
+function attachManagedChannel(
+  channel: ManagedChannel,
+  onDispose: () => void,
+): () => void {
+  let disposed = false;
+  let subscribed = false;
+  let deferredCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const finalizeRemove = () => {
+    if (deferredCleanupTimer) {
+      clearTimeout(deferredCleanupTimer);
+      deferredCleanupTimer = null;
+    }
+    void supabase.removeChannel(channel);
+  };
+
+  channel.subscribe((status) => {
+    if (status === 'SUBSCRIBED') {
+      subscribed = true;
+      if (disposed) finalizeRemove();
+    } else if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && disposed) {
+      finalizeRemove();
+    }
+  });
+
+  return () => {
+    disposed = true;
+    onDispose();
+    if (subscribed) {
+      finalizeRemove();
+    } else if (!deferredCleanupTimer) {
+      // Defer teardown briefly so StrictMode remounts keep the shared WebSocket open across handshake.
+      deferredCleanupTimer = setTimeout(finalizeRemove, 1500);
+    }
+  };
+}
+
 /**
  * Subscribes to one or more Postgres change watches on a single named channel,
  * coalescing rapid bursts within `debounceMs` into a single callback execution.
@@ -21,6 +60,7 @@ export function subscribeCoalescedChannel(
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const pendingCallbacks = new Set<() => void>();
+  let active = true;
 
   const flush = () => {
     timer = null;
@@ -43,7 +83,8 @@ export function subscribeCoalescedChannel(
     timer = setTimeout(flush, debounceMs);
   };
 
-  const channel = supabase.channel(channelName);
+  const instanceName = `${channelName}-${Math.random().toString(36).slice(2, 7)}`;
+  const channel = supabase.channel(instanceName);
 
   for (const watch of watches) {
     const config: {
@@ -62,20 +103,20 @@ export function subscribeCoalescedChannel(
     }
 
     channel.on('postgres_changes', config, () => {
-      schedule(watch.onEvent);
+      if (active) {
+        schedule(watch.onEvent);
+      }
     });
   }
 
-  channel.subscribe();
-
-  return () => {
+  return attachManagedChannel(channel, () => {
+    active = false;
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
     pendingCallbacks.clear();
-    void supabase.removeChannel(channel);
-  };
+  });
 }
 
 export type ShopRealtimeTarget = 'shop-status' | 'deepthis' | 'joyboy' | 'admin';
@@ -99,7 +140,7 @@ export function emitShopRealtimePing(target: ShopRealtimeTarget): void {
       cleaned = true;
       void supabase.removeChannel(channel);
     };
-    const failsafeTimer = window.setTimeout(cleanup, 3000);
+    const failsafeTimer = window.setTimeout(cleanup, 5000);
 
     channel.subscribe((status) => {
       if (status === 'SUBSCRIBED') {
@@ -113,11 +154,10 @@ export function emitShopRealtimePing(target: ShopRealtimeTarget): void {
             window.clearTimeout(failsafeTimer);
             window.setTimeout(cleanup, 250);
           });
-      } else if (
-        status === 'CHANNEL_ERROR' ||
-        status === 'TIMED_OUT' ||
-        status === 'CLOSED'
-      ) {
+      } else if (status === 'CLOSED') {
+        window.clearTimeout(failsafeTimer);
+        cleaned = true;
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         window.clearTimeout(failsafeTimer);
         cleanup();
       }
@@ -152,9 +192,12 @@ export function subscribeShopRealtimePing(
     }, 60);
   };
 
+  let active = true;
+
   const channel = supabase
     .channel(`${SHOP_RT_CHANNEL}-${targets.join('-')}-${Math.random().toString(36).slice(2, 7)}`)
     .on('broadcast', { event: SHOP_RT_EVENT }, (msg) => {
+      if (!active) return;
       const target = msg?.payload?.target as ShopRealtimeTarget | undefined;
       if (target) scheduleTarget(target);
     })
@@ -162,6 +205,7 @@ export function subscribeShopRealtimePing(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'shop_sync_state' },
       (payload) => {
+        if (!active) return;
         const key = String(
           (payload.new as { key?: string } | null)?.key || '',
         );
@@ -175,15 +219,14 @@ export function subscribeShopRealtimePing(
           scheduleTarget('admin');
         }
       },
-    )
-    .subscribe();
+    );
 
-  return () => {
+  return attachManagedChannel(channel, () => {
+    active = false;
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
     pendingTargets.clear();
-    void supabase.removeChannel(channel);
-  };
+  });
 }
