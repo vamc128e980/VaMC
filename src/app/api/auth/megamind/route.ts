@@ -2,11 +2,8 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import {
-  checkRateLimit,
-  getClientIp,
   getSessionSecret,
   isHttpsRequest,
-  resetRateLimit,
 } from '@/lib/auth';
 import { readSupabaseKv, writeSupabaseKv } from '@/lib/supabase-kv';
 
@@ -364,8 +361,6 @@ export async function POST(req: NextRequest) {
       return res;
     }
 
-    const ip = getClientIp(req);
-
     if (action === 'step1') {
       const rawIdentifier = String(body.identifier || '').trim();
       const identifier = rawIdentifier.toLowerCase();
@@ -379,18 +374,6 @@ export async function POST(req: NextRequest) {
         return jsonNoStore(
           { error: 'Operator ID and password are required.' },
           400,
-        );
-      }
-
-      const loginRateKey = `megamind-login:${ip}:${identifier}`;
-      const loginRate = await checkRateLimit(loginRateKey, 10, 300);
-      if (!loginRate.allowed) {
-        return jsonNoStore(
-          {
-            error: `Too many login attempts. Try again in ${loginRate.retryAfterSeconds}s.`,
-          },
-          429,
-          { 'Retry-After': String(loginRate.retryAfterSeconds) },
         );
       }
 
@@ -434,48 +417,13 @@ export async function POST(req: NextRequest) {
         return jsonNoStore({ error: 'Invalid credentials.' }, 401);
       }
 
-      if (account.locked_until) {
-        const lockExpiry = new Date(account.locked_until).getTime();
-        if (Number.isFinite(lockExpiry) && lockExpiry > Date.now()) {
-          const retrySecs = Math.max(1, Math.ceil((lockExpiry - Date.now()) / 1000));
-          return jsonNoStore(
-            {
-              error: `Account temporarily locked due to failed attempts. Try again in ${Math.ceil(retrySecs / 60)} min.`,
-            },
-            423,
-            { 'Retry-After': String(retrySecs) },
-          );
-        }
-      }
-
       const validPass = verifyPasswordHash(
         password,
         String(account.password_hash || ''),
       );
       if (!validPass) {
-        const { data: lockRows } = await supabase.rpc(
-          'record_staff_login_failure',
-          {
-            p_staff_id: account.id,
-            p_max_attempts: 5,
-            p_lockout_seconds: 15 * 60,
-          },
-        );
-        const lockInfo = Array.isArray(lockRows) ? lockRows[0] : lockRows;
-        if (lockInfo?.locked_until) {
-          const retrySecs = Math.max(1, Number(lockInfo.retry_after_seconds ?? 900));
-          return jsonNoStore(
-            {
-              error: `Too many failed attempts. Account locked for ${Math.ceil(retrySecs / 60)} min.`,
-            },
-            423,
-            { 'Retry-After': String(retrySecs) },
-          );
-        }
         return jsonNoStore({ error: 'Invalid credentials.' }, 401);
       }
-
-      await resetRateLimit(loginRateKey);
 
       if (Number(account.failed_attempts ?? 0) > 0 || Boolean(account.locked_until)) {
         const { error: resetErr } = await supabase
@@ -526,17 +474,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const otpRate = await checkRateLimit(`megamind-otp:${ip}`, 5, 300);
-      if (!otpRate.allowed) {
-        return jsonNoStore(
-          {
-            error: `Too many OTP requests. Try again in ${otpRate.retryAfterSeconds}s.`,
-          },
-          429,
-          { 'Retry-After': String(otpRate.retryAfterSeconds) },
-        );
-      }
-
       return jsonNoStore(
         {
           error: 'Email/SMS OTP delivery is not configured on this server. Please use your authenticator app TOTP code.',
@@ -559,17 +496,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const tfaRate = await checkRateLimit(`megamind-2fa:${ip}`, 10, 300);
-      if (!tfaRate.allowed) {
-        return jsonNoStore(
-          {
-            error: `Too many verification attempts. Try again in ${tfaRate.retryAfterSeconds}s.`,
-          },
-          429,
-          { 'Retry-After': String(tfaRate.retryAfterSeconds) },
-        );
-      }
-
       const supabase = getSupabaseAdmin();
       const { data: account } = await supabase
         .from('staff_accounts')
@@ -578,12 +504,7 @@ export async function POST(req: NextRequest) {
         .in('role', MEGAMIND_ROLES)
         .maybeSingle();
 
-      if (
-        !account ||
-        account.is_active === false ||
-        (account.locked_until &&
-          new Date(account.locked_until).getTime() > Date.now())
-      ) {
+      if (!account || account.is_active === false) {
         await clearChallenge(challengeId!);
         return jsonNoStore({ error: 'Account unavailable.' }, 401);
       }

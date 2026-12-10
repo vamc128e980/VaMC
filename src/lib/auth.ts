@@ -267,7 +267,7 @@ export async function getVerifiedSession(
   let accountQuery = supabaseAdmin
     .from('staff_accounts')
     .select(
-      'id, identifier, name, role, is_active, session_version, locked_until',
+      'id, identifier, name, role, is_active, session_version',
     );
   accountQuery = payload.uid
     ? accountQuery.eq('id', payload.uid)
@@ -283,13 +283,6 @@ export async function getVerifiedSession(
 
   const dbVersion = Math.max(1, Number(account.session_version ?? 1));
   if (dbVersion !== payload.sv) {
-    return null;
-  }
-
-  if (
-    account.locked_until &&
-    new Date(account.locked_until).getTime() > Date.now()
-  ) {
     return null;
   }
 
@@ -392,40 +385,11 @@ export function clearSessionCookies(
 }
 
 export async function checkRateLimit(
-  rateKey: string,
-  maxAttempts: number,
-  windowSeconds: number,
+  _rateKey: string,
+  _maxAttempts: number,
+  _windowSeconds: number,
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-  if (!rateKey || rateKey.length > 512 || !Number.isInteger(maxAttempts) || maxAttempts < 1 ||
-      !Number.isInteger(windowSeconds) || windowSeconds < 1) {
-    return { allowed: false, retryAfterSeconds: Math.max(1, windowSeconds || 1) };
-  }
-  try {
-    const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin.rpc('check_rate_limit_atomic', {
-      p_rate_key: rateKey,
-      p_max_attempts: maxAttempts,
-      p_window_seconds: windowSeconds,
-    });
-    if (error || !Array.isArray(data) || !data[0] || typeof data[0].allowed !== 'boolean') {
-      console.error('Atomic rate limit check failed:', error?.message || 'Invalid RPC response');
-      return { allowed: false, retryAfterSeconds: windowSeconds };
-    }
-    return {
-      allowed: data[0].allowed,
-      retryAfterSeconds: Math.max(0, Number(data[0].retry_after_seconds) || 0),
-    };
-  } catch (error) {
-    console.error('Atomic rate limit check failed:', error);
-    return { allowed: false, retryAfterSeconds: windowSeconds };
-  }
+  return { allowed: true, retryAfterSeconds: 0 };
 }
 
-export async function resetRateLimit(rateKey: string): Promise<void> {
-  const supabaseAdmin = getSupabaseAdmin();
-  const { error } = await supabaseAdmin
-    .from('rate_limit_buckets')
-    .delete()
-    .eq('rate_key', rateKey);
-  if (error) throw new Error(`Rate limit reset failed: ${error.message}`);
-}
+export async function resetRateLimit(_rateKey: string): Promise<void> {}

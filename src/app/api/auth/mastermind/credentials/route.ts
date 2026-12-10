@@ -2,8 +2,6 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import {
-  checkRateLimit,
-  getClientIp,
   getSessionSecret,
   hashPasswordScrypt,
   isHttpsRequest,
@@ -34,7 +32,6 @@ interface StaffAccountRow {
   password_hash?: string | null;
   name?: string | null;
   is_active?: boolean | null;
-  locked_until?: string | null;
   session_version?: number | null;
 }
 
@@ -115,21 +112,6 @@ export async function POST(request: NextRequest) {
       return jsonRes({ error: 'Session expired. Sign in again.' }, 401);
     }
 
-    const ip = getClientIp(request);
-    const rateCheck = await checkRateLimit(
-      `mastermind-creds:${ip}:${session.sub.toLowerCase()}`,
-      10,
-      300,
-    );
-    if (!rateCheck.allowed) {
-      return jsonRes(
-        {
-          error: `Too many attempts. Try again in ${rateCheck.retryAfterSeconds}s.`,
-        },
-        429,
-      );
-    }
-
     const body = (await request.json()) as Record<string, unknown>;
     const currentPassword = String(body.currentPassword ?? '').trim();
     const nextIdentifier = String(body.newIdentifier ?? '')
@@ -184,12 +166,7 @@ export async function POST(request: NextRequest) {
     }
 
     const account = accountData as StaffAccountRow | null;
-    if (
-      !account ||
-      account.is_active === false ||
-      (account.locked_until &&
-        new Date(account.locked_until).getTime() > Date.now())
-    ) {
+    if (!account || account.is_active === false) {
       return jsonRes({ error: 'Account not found.' }, 404);
     }
 

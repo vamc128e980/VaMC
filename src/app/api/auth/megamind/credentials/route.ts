@@ -2,8 +2,6 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import {
-  checkRateLimit,
-  getClientIp,
   getSessionSecret,
   hashPasswordScrypt,
   isHttpsRequest,
@@ -140,21 +138,6 @@ export async function POST(request: NextRequest) {
       return jsonResponse({ error: 'Unauthorized session.' }, 401);
     }
 
-    const ip = getClientIp(request);
-    const rateCheck = await checkRateLimit(
-      `megamind-creds:${ip}:${session.identifier.toLowerCase()}`,
-      10,
-      300,
-    );
-    if (!rateCheck.allowed) {
-      return jsonResponse(
-        {
-          error: `Too many attempts. Try again in ${rateCheck.retryAfterSeconds}s.`,
-        },
-        429,
-      );
-    }
-
     let body: Record<string, unknown> = {};
     try {
       body = (await request.json()) as Record<string, unknown>;
@@ -194,19 +177,13 @@ export async function POST(request: NextRequest) {
     const { data: account, error: fetchErr } = await supabaseAdmin
       .from('staff_accounts')
       .select(
-        'id, identifier, name, role, password_hash, is_active, session_version, locked_until',
+        'id, identifier, name, role, password_hash, is_active, session_version',
       )
       .eq('id', session.id)
       .in('role', MEGAMIND_ROLES)
       .maybeSingle();
 
-    if (
-      fetchErr ||
-      !account ||
-      account.is_active === false ||
-      (account.locked_until &&
-        new Date(account.locked_until).getTime() > Date.now())
-    ) {
+    if (fetchErr || !account || account.is_active === false) {
       return jsonResponse({ error: 'Account not found.' }, 404);
     }
 

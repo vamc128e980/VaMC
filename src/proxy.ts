@@ -176,7 +176,7 @@ async function verifySessionVersion(
     const queryUrl = new URL('/rest/v1/staff_accounts', supabaseUrl);
     queryUrl.searchParams.set(
       'select',
-      'session_version,is_active,locked_until',
+      'session_version,is_active',
     );
     if (payload.uid) {
       queryUrl.searchParams.set('id', `eq.${payload.uid}`);
@@ -205,18 +205,10 @@ async function verifySessionVersion(
     const rows = (await res.json()) as Array<{
       session_version?: number;
       is_active?: boolean;
-      locked_until?: string | null;
     }>;
 
     const account = rows?.[0];
     if (!account || account.is_active === false) {
-      return false;
-    }
-
-    if (
-      account.locked_until &&
-      new Date(account.locked_until).getTime() > Date.now()
-    ) {
       return false;
     }
 
@@ -333,7 +325,7 @@ async function verifyPortalSessionVersion(
     const queryUrl = new URL('/rest/v1/staff_accounts', supabaseUrl);
     queryUrl.searchParams.set(
       'select',
-      'session_version,is_active,role,locked_until',
+      'session_version,is_active,role',
     );
     if (payload.portal === 'megamind' && payload.id !== undefined) {
       queryUrl.searchParams.set('id', `eq.${String(payload.id)}`);
@@ -363,14 +355,13 @@ async function verifyPortalSessionVersion(
       session_version?: number;
       is_active?: boolean;
       role?: string | null;
-      locked_until?: string | null;
     }>;
 
     if ((!rows || rows.length === 0) && payload.portal === 'mastermind') {
       const emailUrl = new URL('/rest/v1/staff_accounts', supabaseUrl);
       emailUrl.searchParams.set(
         'select',
-        'session_version,is_active,role,locked_until',
+        'session_version,is_active,role',
       );
       const escapedEmail = payload.sub.trim().toLowerCase().replace(/[%_\\]/g, '\\$&');
       emailUrl.searchParams.set(
@@ -396,9 +387,6 @@ async function verifyPortalSessionVersion(
 
     const account = rows?.[0];
     if (!account || account.is_active === false) {
-      return false;
-    }
-    if (account.locked_until && new Date(account.locked_until).getTime() > Date.now()) {
       return false;
     }
     if (account.role && !allowedRoles.includes(account.role)) {

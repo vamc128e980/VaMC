@@ -1,10 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
-  checkRateLimit,
-  getClientIp,
   isScryptHash,
-  resetRateLimit,
   verifyPasswordScrypt,
 } from '@/lib/auth';
 import { appendAdminWaiterSyncEvent, readAdminWaiterSyncState } from '@/lib/admin-sync-store';
@@ -77,17 +74,6 @@ export async function POST(req: NextRequest) {
     return jsonNoStore({ error: 'Unauthorized' }, 401);
   }
 
-  const ip = getClientIp(req);
-  const rateKey = `mastermind-pin-verify:${ip}`;
-  const rate = await checkRateLimit(rateKey, 15, 300);
-  if (!rate.allowed) {
-    return jsonNoStore(
-      { error: 'Too many PIN attempts. Try again later.' },
-      429,
-      { 'Retry-After': String(rate.retryAfterSeconds) },
-    );
-  }
-
   let body: unknown;
   try {
     body = await req.json();
@@ -106,7 +92,7 @@ export async function POST(req: NextRequest) {
   const supabaseAdmin = getSupabaseAdmin();
   let query = supabaseAdmin
     .from('staff_accounts')
-    .select('id, identifier, name, password_hash, is_active, locked_until')
+    .select('id, identifier, name, password_hash, is_active')
     .eq('role', 'waiter')
     .eq('is_active', true);
 
@@ -121,7 +107,6 @@ export async function POST(req: NextRequest) {
 
   const matchedWaiter = (candidates ?? []).find(
     (row) =>
-      !(row.locked_until && new Date(row.locked_until).getTime() > Date.now()) &&
       typeof row.password_hash === 'string' &&
       isScryptHash(row.password_hash) &&
       verifyPasswordScrypt(parsed.data.waiterPin, row.password_hash),
@@ -133,8 +118,6 @@ export async function POST(req: NextRequest) {
       401,
     );
   }
-
-  await resetRateLimit(rateKey);
 
   const verifiedAt = new Date().toISOString();
   const waiterName = String(matchedWaiter.name || matchedWaiter.identifier || 'Waiter').trim();

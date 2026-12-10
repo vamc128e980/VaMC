@@ -70,7 +70,7 @@ export async function hasMastermindAccess(req: NextRequest): Promise<boolean> {
     const escaped = escapeIlikePattern(normalized);
     let { data: account } = await supabaseAdmin
       .from('staff_accounts')
-      .select('id, is_active, session_version, locked_until')
+      .select('id, is_active, session_version')
       .ilike('identifier', escaped)
       .in('role', ['mastermind', 'admin'])
       .limit(1)
@@ -79,7 +79,7 @@ export async function hasMastermindAccess(req: NextRequest): Promise<boolean> {
     if (!account) {
       const byEmail = await supabaseAdmin
         .from('staff_accounts')
-        .select('id, is_active, session_version, locked_until')
+        .select('id, is_active, session_version')
         .ilike('email', escaped)
         .in('role', ['mastermind', 'admin'])
         .limit(1)
@@ -90,8 +90,6 @@ export async function hasMastermindAccess(req: NextRequest): Promise<boolean> {
     if (
       !account ||
       account.is_active === false ||
-      (account.locked_until &&
-        new Date(account.locked_until).getTime() > Date.now()) ||
       Number(account.session_version ?? 1) !== payload.sv
     ) {
       return false;
@@ -116,7 +114,7 @@ export async function hasMegamindAccess(req: NextRequest): Promise<boolean> {
     const supabaseAdmin = getSupabaseAdmin();
     const { data: account } = await supabaseAdmin
       .from('staff_accounts')
-      .select('id, is_active, session_version, locked_until')
+      .select('id, is_active, session_version')
       .eq('id', payload.id)
       .in('role', ['megamind', 'admin'])
       .maybeSingle();
@@ -124,8 +122,6 @@ export async function hasMegamindAccess(req: NextRequest): Promise<boolean> {
     if (
       !account ||
       account.is_active === false ||
-      (account.locked_until &&
-        new Date(account.locked_until).getTime() > Date.now()) ||
       Number(account.session_version ?? 1) !== Number(payload.v)
     ) {
       return false;

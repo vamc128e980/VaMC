@@ -100,7 +100,6 @@ function LoginContent() {
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [lockoutSeconds, setLockoutSeconds] = useState<number>(0);
 
   useEffect(() => {
     void fetch('/api/auth/login/verify', {
@@ -117,23 +116,14 @@ function LoginContent() {
       setRole('waiter');
     }
     setErrorMsg('');
-    setLockoutSeconds(0);
   }, [queryRole]);
-
-  useEffect(() => {
-    if (lockoutSeconds <= 0) return;
-    const timer = window.setInterval(() => {
-      setLockoutSeconds((prev) => (prev > 1 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [lockoutSeconds]);
 
   const handleLogin = async (
     identifier: string,
     password: string,
     targetRole: UserRole,
   ) => {
-    if (loading || lockoutSeconds > 0) return;
+    if (loading) return;
 
     setErrorMsg('');
     const cleanIdentifier = identifier.trim();
@@ -166,14 +156,6 @@ function LoginContent() {
       const result = contentType.includes('application/json')
         ? await response.json()
         : null;
-
-      if (response.status === 423 || response.status === 429) {
-        const retrySecs = Number(result?.retryAfterSeconds ?? 60);
-        setLockoutSeconds(retrySecs > 0 ? retrySecs : 60);
-        throw new Error(
-          result?.error || 'Account temporarily locked. Please wait before retrying.',
-        );
-      }
 
       if (!response.ok || !result?.success) {
         throw new Error(
@@ -240,7 +222,6 @@ function LoginContent() {
                   onClick={() => {
                     setRole(tabRole);
                     setErrorMsg('');
-                    setLockoutSeconds(0);
                   }}
                   className={`relative z-10 min-h-[44px] py-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
                     isSelected
@@ -275,12 +256,6 @@ function LoginContent() {
                 className="w-full rounded-2xl p-3 bg-rose-500/12 border border-rose-500/35 text-rose-700 text-xs font-semibold text-center space-y-1 flex flex-col justify-center"
               >
                 <p>{errorMsg}</p>
-                {lockoutSeconds > 0 && (
-                  <p className="text-[#4f40ac] font-black">
-                    Retry available in {Math.floor(lockoutSeconds / 60)}:
-                    {String(lockoutSeconds % 60).padStart(2, '0')}
-                  </p>
-                )}
               </motion.div>
             )}
           </AnimatePresence>
@@ -316,7 +291,7 @@ function LoginContent() {
                       type="text"
                       required
                       autoComplete="username"
-                      disabled={loading || lockoutSeconds > 0}
+                      disabled={loading}
                       placeholder="Enter waiter name or ID"
                       value={waiterInput}
                       onChange={(e) => setWaiterInput(e.target.value)}
@@ -342,7 +317,7 @@ function LoginContent() {
                       type="password"
                       required
                       autoComplete="current-password"
-                      disabled={loading || lockoutSeconds > 0}
+                      disabled={loading}
                       placeholder="••••••••"
                       value={waiterPassword}
                       onChange={(e) => setWaiterPassword(e.target.value)}
@@ -355,21 +330,15 @@ function LoginContent() {
                   whileHover={{ scale: 1.01 }}
                   whileTap={{ scale: 0.97 }}
                   transition={loginSpring}
-                  disabled={loading || lockoutSeconds > 0}
+                  disabled={loading}
                   type="submit"
                   className="void-glass-submit w-full min-h-[46px] mt-2 py-3 rounded-2xl font-black text-xs tracking-wider uppercase flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <span>
-                    {loading
-                      ? 'Verifying Staff...'
-                      : lockoutSeconds > 0
-                        ? 'Temporarily Locked'
-                        : 'Access Waiter Floor'}
+                    {loading ? 'Verifying Staff...' : 'Access Waiter Floor'}
                   </span>
 
-                  {!loading && lockoutSeconds === 0 && (
-                    <ArrowRight className="w-4 h-4" />
-                  )}
+                  {!loading && <ArrowRight className="w-4 h-4" />}
                 </motion.button>
               </motion.form>
             ) : (
@@ -402,7 +371,7 @@ function LoginContent() {
                       type="email"
                       required
                       autoComplete="username"
-                      disabled={loading || lockoutSeconds > 0}
+                      disabled={loading}
                       placeholder="admin@restaurant.com"
                       value={adminEmail}
                       onChange={(e) => setAdminEmail(e.target.value)}
@@ -428,7 +397,7 @@ function LoginContent() {
                       type="password"
                       required
                       autoComplete="current-password"
-                      disabled={loading || lockoutSeconds > 0}
+                      disabled={loading}
                       placeholder="••••••••"
                       value={adminPassword}
                       onChange={(e) => setAdminPassword(e.target.value)}
@@ -441,21 +410,17 @@ function LoginContent() {
                   whileHover={{ scale: 1.01 }}
                   whileTap={{ scale: 0.97 }}
                   transition={loginSpring}
-                  disabled={loading || lockoutSeconds > 0}
+                  disabled={loading}
                   type="submit"
                   className="void-glass-submit w-full min-h-[46px] mt-2 py-3 rounded-2xl font-black text-xs tracking-wider uppercase flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <span>
                     {loading
                       ? 'Verifying Admin...'
-                      : lockoutSeconds > 0
-                        ? 'Temporarily Locked'
-                        : 'Access Admin Dashboard'}
+                      : 'Access Admin Dashboard'}
                   </span>
 
-                  {!loading && lockoutSeconds === 0 && (
-                    <ArrowRight className="w-4 h-4" />
-                  )}
+                  {!loading && <ArrowRight className="w-4 h-4" />}
                 </motion.button>
               </motion.form>
             )}

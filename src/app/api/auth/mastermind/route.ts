@@ -2,12 +2,9 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import {
-  checkRateLimit,
-  getClientIp,
   getSessionSecret,
   isHttpsRequest,
   isScryptHash,
-  resetRateLimit,
   verifyPasswordScrypt,
 } from '@/lib/auth';
 
@@ -279,18 +276,6 @@ export async function POST(request: NextRequest) {
     }
 
     const identifier = rawIdentifier.toLowerCase();
-    const ip = getClientIp(request);
-    const rateKey = `mastermind-login:${ip}:${identifier}`;
-    const rateCheck = await checkRateLimit(rateKey, 10, 300);
-    if (!rateCheck.allowed) {
-      return jsonRes(
-        {
-          error: `Too many login attempts. Try again in ${rateCheck.retryAfterSeconds}s.`,
-        },
-        429,
-        { 'Retry-After': String(rateCheck.retryAfterSeconds) },
-      );
-    }
 
     const secret = getSessionSecret();
     const supabaseAdmin = getSupabaseAdmin();
@@ -298,20 +283,6 @@ export async function POST(request: NextRequest) {
 
     if (!account || account.is_active === false) {
       return jsonRes({ error: 'Invalid Mastermind credentials.' }, 401);
-    }
-
-    if (account.locked_until) {
-      const lockExpiry = new Date(account.locked_until).getTime();
-      if (Number.isFinite(lockExpiry) && lockExpiry > Date.now()) {
-        const retrySecs = Math.max(1, Math.ceil((lockExpiry - Date.now()) / 1000));
-        return jsonRes(
-          {
-            error: `Account temporarily locked due to failed attempts. Try again in ${Math.ceil(retrySecs / 60)} min.`,
-          },
-          423,
-          { 'Retry-After': String(retrySecs) },
-        );
-      }
     }
 
     const storedHash =
@@ -322,29 +293,8 @@ export async function POST(request: NextRequest) {
       verifyPasswordScrypt(rawPassword, storedHash);
 
     if (!validPassword) {
-      const { data: lockRows } = await supabaseAdmin.rpc(
-        'record_staff_login_failure',
-        {
-          p_staff_id: account.id,
-          p_max_attempts: 5,
-          p_lockout_seconds: 15 * 60,
-        },
-      );
-      const lockInfo = Array.isArray(lockRows) ? lockRows[0] : lockRows;
-      if (lockInfo?.locked_until) {
-        const retrySecs = Math.max(1, Number(lockInfo.retry_after_seconds ?? 900));
-        return jsonRes(
-          {
-            error: `Too many failed attempts. Account locked for ${Math.ceil(retrySecs / 60)} min.`,
-          },
-          423,
-          { 'Retry-After': String(retrySecs) },
-        );
-      }
       return jsonRes({ error: 'Invalid Mastermind credentials.' }, 401);
     }
-
-    await resetRateLimit(rateKey);
 
     if (Number(account.failed_attempts ?? 0) > 0 || Boolean(account.locked_until)) {
       const { error: resetErr } = await supabaseAdmin

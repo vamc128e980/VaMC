@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-server';
 import {
-  checkRateLimit,
   createSessionToken,
-  getClientIp,
   hashPasswordScrypt,
   isHttpsRequest,
   requireRole,
-  resetRateLimit,
   setSessionCookies,
   verifyPasswordScrypt,
   getSessionSecret,
@@ -155,7 +152,7 @@ export async function PATCH(request: NextRequest) {
 
     const { data: adminRow, error: fetchErr } = await supabaseAdmin
       .from('staff_accounts')
-      .select('id, identifier, name, password_hash, session_version, is_active, locked_until')
+      .select('id, identifier, name, password_hash, session_version, is_active')
       .eq('id', auth.session.id)
       .eq('role', 'admin')
       .maybeSingle();
@@ -166,9 +163,6 @@ export async function PATCH(request: NextRequest) {
     if (adminRow.is_active === false) {
       return jsonNoStore({ error: 'Account is disabled.' }, 403);
     }
-    if (adminRow.locked_until && new Date(adminRow.locked_until).getTime() > Date.now()) {
-      return jsonNoStore({ error: 'Account is temporarily locked.' }, 423);
-    }
     if (
       currentIdentifier &&
       currentIdentifier !== String(adminRow.identifier || '').trim().toLowerCase()
@@ -176,38 +170,9 @@ export async function PATCH(request: NextRequest) {
       return jsonNoStore({ error: 'Current login ID does not match.' }, 401);
     }
 
-    const ip = getClientIp(request);
-    const selfRateKey = `admin-self:${ip}:${auth.session.id}`;
-    const selfRate = await checkRateLimit(selfRateKey, 10, 300);
-    if (!selfRate.allowed) {
-      return jsonNoStore(
-        { error: 'Too many verification attempts. Please try again later.' },
-        429,
-        { 'Retry-After': String(selfRate.retryAfterSeconds) },
-      );
-    }
-
     if (!verifyPasswordScrypt(currentPassword, adminRow.password_hash)) {
-      const { data: lockRows } = await supabaseAdmin.rpc(
-        'record_staff_login_failure',
-        {
-          p_staff_id: adminRow.id,
-          p_max_attempts: 5,
-          p_lockout_seconds: 15 * 60,
-        },
-      );
-      const lockInfo = Array.isArray(lockRows) ? lockRows[0] : lockRows;
-      if (lockInfo?.locked_until) {
-        const retrySecs = Math.max(1, Number(lockInfo.retry_after_seconds ?? 900));
-        return jsonNoStore(
-          { error: `Too many failed attempts. Account locked for ${Math.ceil(retrySecs / 60)} min.` },
-          423,
-          { 'Retry-After': String(retrySecs) },
-        );
-      }
       return jsonNoStore({ error: 'Incorrect current password.' }, 401);
     }
-    await resetRateLimit(selfRateKey);
 
     const nextVersion = Number(adminRow.session_version ?? 1) + 1;
     const nextIdentifier = newIdentifier || adminRow.identifier;

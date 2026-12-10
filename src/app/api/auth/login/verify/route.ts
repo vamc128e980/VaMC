@@ -6,24 +6,19 @@ export const dynamic = 'force-dynamic';
 import {
   SESSION_COOKIE,
   UserRole,
-  checkRateLimit,
   clearSessionCookies,
   createSessionToken,
-  getClientIp,
   getSessionSecret,
   getVerifiedSession,
   hashPasswordScrypt,
   isHttpsRequest,
   isScryptHash,
-  resetRateLimit,
   setSessionCookies,
   verifySessionTokenStructure,
   verifyPasswordScrypt,
 } from '@/lib/auth';
 
 const MAX_BODY_SIZE = 8192;
-const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_MINUTES = 15;
 const ACCOUNT_COLUMNS =
   'id, role, identifier, password_hash, name, is_active, session_version, failed_attempts, locked_until';
 
@@ -169,30 +164,14 @@ export async function POST(request: NextRequest) {
     }
 
     const targetRole = requestedRole as UserRole;
-    const ip = getClientIp(request);
-    const rateKey = `login:${targetRole}:${ip}:${identifier}`;
 
-    const [rateCheck, primaryLookup] = await Promise.all([
-      checkRateLimit(rateKey, 10, 300),
-      supabaseAdmin
-        .from('staff_accounts')
-        .select(ACCOUNT_COLUMNS)
-        .eq('role', targetRole)
-        .eq('identifier', identifier)
-        .limit(1)
-        .maybeSingle(),
-    ]);
-
-    if (!rateCheck.allowed) {
-      return jsonResponse(
-        {
-          error: `Too many login attempts. Try again in ${rateCheck.retryAfterSeconds} seconds.`,
-          retryAfterSeconds: rateCheck.retryAfterSeconds,
-        },
-        429,
-        { 'Retry-After': String(rateCheck.retryAfterSeconds) },
-      );
-    }
+    const primaryLookup = await supabaseAdmin
+      .from('staff_accounts')
+      .select(ACCOUNT_COLUMNS)
+      .eq('role', targetRole)
+      .eq('identifier', identifier)
+      .limit(1)
+      .maybeSingle();
 
     let account = primaryLookup.data;
     let queryError = primaryLookup.error;
@@ -226,25 +205,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (account.locked_until) {
-      const lockedUntilMs = new Date(account.locked_until).getTime();
-      if (lockedUntilMs > Date.now()) {
-        const remainingSeconds = Math.max(
-          1,
-          Math.ceil((lockedUntilMs - Date.now()) / 1000),
-        );
-        return jsonResponse(
-          {
-            error: `Account temporarily locked due to failed attempts. Try again in ${Math.ceil(remainingSeconds / 60)} minute(s).`,
-            lockedUntil: account.locked_until,
-            retryAfterSeconds: remainingSeconds,
-          },
-          423,
-          { 'Retry-After': String(remainingSeconds) },
-        );
-      }
-    }
-
     const storedHash =
       typeof account.password_hash === 'string' ? account.password_hash : '';
     let validPassword = false;
@@ -271,34 +231,6 @@ export async function POST(request: NextRequest) {
     }
 
     if (!validPassword) {
-      const { data: failureResult, error: attemptUpdateErr } = await supabaseAdmin.rpc(
-        'record_staff_login_failure',
-        {
-          p_staff_id: account.id,
-          p_max_attempts: MAX_FAILED_ATTEMPTS,
-          p_lockout_seconds: LOCKOUT_MINUTES * 60,
-        },
-      );
-      const failure = Array.isArray(failureResult) ? failureResult[0] : null;
-      if (attemptUpdateErr || !failure) {
-        console.error('Failed-attempt counter update failed:', attemptUpdateErr?.message || 'No account updated');
-        return jsonResponse({ error: 'Authentication service unavailable.' }, 503);
-      }
-
-      if (failure.locked_until) {
-        const lockExpiry = String(failure.locked_until);
-        const retryAfterSeconds = Math.max(1, Number(failure.retry_after_seconds) || LOCKOUT_MINUTES * 60);
-        return jsonResponse(
-          {
-            error: `Account locked for ${LOCKOUT_MINUTES} minutes after too many failed attempts.`,
-            lockedUntil: lockExpiry,
-            retryAfterSeconds,
-          },
-          423,
-          { 'Retry-After': String(retryAfterSeconds) },
-        );
-      }
-
       return jsonResponse(
         { error: 'Invalid credentials. Please verify your details.' },
         401,
@@ -308,22 +240,19 @@ export async function POST(request: NextRequest) {
     const hadFailures =
       Number(account.failed_attempts ?? 0) > 0 || Boolean(account.locked_until);
 
-    const [failureResetResult] = await Promise.all([
-      hadFailures
-        ? supabaseAdmin
-            .from('staff_accounts')
-            .update({
-              failed_attempts: 0,
-              locked_until: null,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', account.id)
-        : Promise.resolve(),
-      resetRateLimit(rateKey),
-    ]);
-    if (failureResetResult && 'error' in failureResetResult && failureResetResult.error) {
-      console.error('Login failure-counter reset failed:', failureResetResult.error.message);
-      return jsonResponse({ error: 'Authentication service unavailable.' }, 503);
+    if (hadFailures) {
+      const { error: failureResetErr } = await supabaseAdmin
+        .from('staff_accounts')
+        .update({
+          failed_attempts: 0,
+          locked_until: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', account.id);
+      if (failureResetErr) {
+        console.error('Login failure-counter reset failed:', failureResetErr.message);
+        return jsonResponse({ error: 'Authentication service unavailable.' }, 503);
+      }
     }
 
     const sessionIdentifier = String(account.identifier || identifier)
